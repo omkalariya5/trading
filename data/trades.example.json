@@ -1,0 +1,14 @@
+[
+  {
+    "id": "example_trade_1",
+    "pair": "XAUUSD",
+    "date": "2026-01-02",
+    "pnl": 100,
+    "rr": "2.5",
+    "lotSize": "0.01",
+    "notes": "Example trade entry.",
+    "screenshot": "",
+    "week": "2026-W01",
+    "createdAt": "2026-01-02T10:00:00.000Z"
+  }
+]

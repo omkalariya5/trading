@@ -1,0 +1,15 @@
+{
+  "activeAccountId": "acc_example_1",
+  "accounts": [
+    {
+      "id": "acc_example_1",
+      "name": "Demo Account (5K)",
+      "initialBalance": 5000,
+      "maxDailyLossPercent": 5,
+      "maxOverallLossPercent": 10,
+      "profitTargetPercent": 8,
+      "status": "active",
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    }
+  ]
+}
