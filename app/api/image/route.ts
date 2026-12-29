@@ -10,16 +10,21 @@ export async function GET(request: Request) {
     return new NextResponse('File parameter missing', { status: 400 });
   }
 
+  if (filename.startsWith('http://') || filename.startsWith('https://')) {
+    return NextResponse.redirect(filename);
+  }
+
   try {
-    // filename is expected to be something like "/uploads/123-ss.png"
-    // Since it starts with a slash, we can just join it with 'public'
-    // But to be safe on Windows, let's remove the leading slash if it exists
-    const cleanFilename = filename.startsWith('/') ? filename.slice(1) : filename;
-    const filePath = path.join(process.cwd(), 'public', cleanFilename);
-    
+    const uploadsRoot = path.resolve(process.cwd(), 'public', 'uploads');
+    const cleanFilename = path.basename(filename);
+    const filePath = path.resolve(uploadsRoot, cleanFilename);
+
+    if (!filePath.startsWith(uploadsRoot + path.sep)) {
+      return new NextResponse('Invalid file path', { status: 400 });
+    }
+
     const fileBuffer = await fs.readFile(filePath);
-    
-    // Determine content type
+
     let contentType = 'image/jpeg';
     if (filePath.endsWith('.png')) contentType = 'image/png';
     else if (filePath.endsWith('.gif')) contentType = 'image/gif';
@@ -31,7 +36,7 @@ export async function GET(request: Request) {
         'Cache-Control': 'public, max-age=31536000, immutable',
       },
     });
-  } catch (error) {
+  } catch {
     return new NextResponse('Image not found: ' + filename, { status: 404 });
   }
 }

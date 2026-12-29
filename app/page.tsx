@@ -1,6 +1,20 @@
 "use client";
 
 import { useState, useEffect, useMemo } from "react";
+import {
+  StorageMode,
+  compressImageToDataUrl,
+  filterLocalNotesForAccount,
+  getScreenshotUrl,
+  loadLocalAccounts,
+  loadLocalChallenge,
+  loadLocalNotesAll,
+  loadLocalTrades,
+  saveLocalAccounts,
+  saveLocalChallenge,
+  saveLocalNotesAll,
+  saveLocalTrades,
+} from "@/lib/browser-storage";
 
 type Trade = {
   id: string;
@@ -100,6 +114,11 @@ export default function Home() {
   const [tradeToDelete, setTradeToDelete] = useState<Trade | null>(null);
   const [activeLightboxTrade, setActiveLightboxTrade] = useState<Trade | null>(null);
   const [editingTradeId, setEditingTradeId] = useState<string | null>(null);
+  const [storageMode, setStorageMode] = useState<StorageMode>("filesystem");
+  const [showStorageBanner, setShowStorageBanner] = useState(true);
+  const [tradeError, setTradeError] = useState<string | null>(null);
+  const [tradeWarning, setTradeWarning] = useState<string | null>(null);
+  const [isSavingTrade, setIsSavingTrade] = useState(false);
 
   // Trade Form state
   const [pair, setPair] = useState("");
@@ -139,10 +158,58 @@ export default function Home() {
     fetchAccountsInitial();
   }, []);
 
+  const applyLocalTrades = (accId: string) => {
+    const all = loadLocalTrades();
+    const active = all.filter((t) => (t.accountId || "acc_1") === accId);
+    setAllTrades(all);
+    setTrades(active);
+    const weeks = Array.from(new Set(active.map((t) => t.week))).sort((a, b) =>
+      b.localeCompare(a)
+    );
+    setSelectedWeek(weeks.length > 0 ? weeks[0] : "");
+    setLoading(false);
+  };
+
+  const applyLocalChallenge = (acc?: Account) => {
+    const nextChallenge = acc
+      ? {
+          initialBalance: acc.initialBalance,
+          maxDailyLossPercent: acc.maxDailyLossPercent,
+          maxOverallLossPercent: acc.maxOverallLossPercent,
+          profitTargetPercent: acc.profitTargetPercent,
+        }
+      : loadLocalChallenge();
+    setChallenge(nextChallenge);
+    setCalcAccount(nextChallenge.initialBalance.toString());
+    setCalcRiskAmount(((nextChallenge.initialBalance * 1) / 100).toFixed(2));
+  };
+
   const fetchAccountsInitial = async () => {
     try {
       const res = await fetch("/api/accounts");
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+
+      if (data.storageMode === "local-browser") {
+        setStorageMode("local-browser");
+        const localData = loadLocalAccounts();
+        setAccounts(localData.accounts);
+        setActiveAccountId(localData.activeAccountId);
+        const activeAcc = localData.accounts.find(
+          (a) => a.id === localData.activeAccountId
+        );
+        applyLocalChallenge(activeAcc);
+        applyLocalTrades(localData.activeAccountId);
+        setWeeklyNotes(
+          filterLocalNotesForAccount(loadLocalNotesAll(), localData.activeAccountId)
+        );
+        return;
+      }
+
+      if (data.storageMode) {
+        setStorageMode(data.storageMode);
+      }
+
       if (data.accounts && data.accounts.length > 0) {
         setAccounts(data.accounts);
         const curActiveId = data.activeAccountId || data.accounts[0].id;
@@ -176,6 +243,20 @@ export default function Home() {
 
   const handleSwitchAccount = async (accId: string) => {
     setShowAccountDropdown(false);
+    if (storageMode === "local-browser") {
+      const localData = loadLocalAccounts();
+      if (!localData.accounts.some((a) => a.id === accId)) return;
+      localData.activeAccountId = accId;
+      saveLocalAccounts(localData);
+      setActiveAccountId(accId);
+      setAccounts(localData.accounts);
+      applyLocalTrades(accId);
+      setWeeklyNotes(filterLocalNotesForAccount(loadLocalNotesAll(), accId));
+      const switched = localData.accounts.find((a) => a.id === accId);
+      if (switched) applyLocalChallenge(switched);
+      return;
+    }
+
     try {
       const res = await fetch("/api/accounts", {
         method: "PUT",
@@ -210,11 +291,51 @@ export default function Home() {
     setIsCreatingAccount(true);
     try {
       const balanceNum = parseFloat(newAccountBalance) || 5000;
+      const accountName =
+        newAccountName.trim() ||
+        `Account #${accounts.length + 1} (${balanceNum >= 1000 ? balanceNum / 1000 + "K" : "$" + balanceNum})`;
+
+      if (storageMode === "local-browser") {
+        const localData = loadLocalAccounts();
+        if (markPreviousBreached && localData.activeAccountId) {
+          const prevAcc = localData.accounts.find(
+            (a) => a.id === localData.activeAccountId
+          );
+          if (prevAcc && prevAcc.status === "active") {
+            prevAcc.status = "breached";
+            prevAcc.breachedAt = new Date().toISOString();
+          }
+        }
+        const newAccount: Account = {
+          id: `acc_${Date.now()}`,
+          name: accountName,
+          initialBalance: balanceNum,
+          maxDailyLossPercent: parseFloat(newAccountDailyLoss) || 5,
+          maxOverallLossPercent: parseFloat(newAccountOverallLoss) || 10,
+          profitTargetPercent: parseFloat(newAccountProfitTarget) || 8,
+          status: "active",
+          createdAt: new Date().toISOString(),
+        };
+        localData.accounts.unshift(newAccount);
+        localData.activeAccountId = newAccount.id;
+        saveLocalAccounts(localData);
+        setAccounts(localData.accounts);
+        setActiveAccountId(newAccount.id);
+        setShowResetAccountModal(false);
+        setNewAccountName("");
+        applyLocalTrades(newAccount.id);
+        setWeeklyNotes(
+          filterLocalNotesForAccount(loadLocalNotesAll(), newAccount.id)
+        );
+        applyLocalChallenge(newAccount);
+        return;
+      }
+
       const res = await fetch("/api/accounts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: newAccountName.trim() || `Account #${accounts.length + 1} (${balanceNum >= 1000 ? balanceNum / 1000 + "K" : "$" + balanceNum})`,
+          name: accountName,
           initialBalance: balanceNum,
           maxDailyLossPercent: parseFloat(newAccountDailyLoss) || 5,
           maxOverallLossPercent: parseFloat(newAccountOverallLoss) || 10,
@@ -264,6 +385,10 @@ export default function Home() {
 
   const fetchTrades = async (accId?: string) => {
     const targetId = accId || activeAccountId;
+    if (storageMode === "local-browser") {
+      applyLocalTrades(targetId);
+      return;
+    }
     try {
       const [resActive, resAll] = await Promise.all([
         fetch(`/api/trades?accountId=${targetId}`),
@@ -271,6 +396,12 @@ export default function Home() {
       ]);
       const dataActive = await resActive.json();
       const dataAll = await resAll.json();
+
+      if (dataActive.storageMode === "local-browser") {
+        setStorageMode("local-browser");
+        applyLocalTrades(targetId);
+        return;
+      }
 
       if (dataActive.trades) {
         setTrades(dataActive.trades);
@@ -294,9 +425,18 @@ export default function Home() {
 
   const fetchWeeklyNotes = async (accId?: string) => {
     const targetId = accId || activeAccountId;
+    if (storageMode === "local-browser") {
+      setWeeklyNotes(filterLocalNotesForAccount(loadLocalNotesAll(), targetId));
+      return;
+    }
     try {
       const res = await fetch(`/api/notes?accountId=${targetId}`);
       const data = await res.json();
+      if (data.storageMode === "local-browser") {
+        setStorageMode("local-browser");
+        setWeeklyNotes(filterLocalNotesForAccount(loadLocalNotesAll(), targetId));
+        return;
+      }
       if (data.notes) {
         setWeeklyNotes(data.notes);
       }
@@ -315,30 +455,75 @@ export default function Home() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setTradeError(null);
+    setTradeWarning(null);
 
-    const formData = new FormData();
-    formData.append("accountId", activeAccountId);
-    formData.append("pair", pair.toUpperCase());
-    formData.append("date", date);
-    formData.append("pnl", pnl);
-    formData.append("rr", rr);
-    formData.append("lotSize", lotSize);
-    formData.append("notes", notes);
-    formData.append("week", getWeekNumber(new Date(date)));
-    if (screenshot) {
-      formData.append("screenshot", screenshot);
+    const parsedPnl = parseFloat(pnl);
+    if (!pair.trim() || !date || isNaN(parsedPnl)) {
+      setTradeError("Please enter a valid pair, date, and P&L amount.");
+      return;
     }
 
+    const week = getWeekNumber(new Date(date));
+    setIsSavingTrade(true);
+
     try {
-      const url = editingTradeId ? `/api/trades/${editingTradeId}` : "/api/trades";
-      const method = editingTradeId ? "PUT" : "POST";
+      if (storageMode === "local-browser") {
+        const localTrades = loadLocalTrades();
+        let screenshotData = "";
+        if (editingTradeId) {
+          const existing = localTrades.find((t) => t.id === editingTradeId);
+          screenshotData = existing?.screenshot || "";
+        }
+        if (screenshot) {
+          try {
+            screenshotData = await compressImageToDataUrl(screenshot);
+          } catch {
+            setTradeError("Could not read screenshot image. Try a different file or save without it.");
+            return;
+          }
+        }
 
-      const res = await fetch(url, {
-        method,
-        body: formData,
-      });
+        if (editingTradeId) {
+          const idx = localTrades.findIndex((t) => t.id === editingTradeId);
+          if (idx === -1) {
+            setTradeError("Trade not found.");
+            return;
+          }
+          localTrades[idx] = {
+            ...localTrades[idx],
+            accountId: localTrades[idx].accountId || activeAccountId,
+            pair: pair.toUpperCase(),
+            date,
+            pnl: parsedPnl,
+            rr,
+            lotSize,
+            notes,
+            screenshot: screenshotData,
+            week,
+          };
+        } else {
+          localTrades.unshift({
+            id: Date.now().toString(),
+            accountId: activeAccountId,
+            pair: pair.toUpperCase(),
+            date,
+            pnl: parsedPnl,
+            rr,
+            lotSize,
+            notes,
+            screenshot: screenshotData,
+            week,
+            createdAt: new Date().toISOString(),
+          });
+        }
 
-      if (res.ok) {
+        const saved = saveLocalTrades(localTrades);
+        if (!saved.ok) {
+          setTradeError(saved.error);
+          return;
+        }
+
         setShowModal(false);
         setEditingTradeId(null);
         setPair("");
@@ -348,14 +533,62 @@ export default function Home() {
         setLotSize("");
         setNotes("");
         setScreenshot(null);
-        fetchTrades(activeAccountId);
+        applyLocalTrades(activeAccountId);
+        return;
       }
+
+      const formData = new FormData();
+      formData.append("accountId", activeAccountId);
+      formData.append("pair", pair.toUpperCase());
+      formData.append("date", date);
+      formData.append("pnl", pnl);
+      formData.append("rr", rr);
+      formData.append("lotSize", lotSize);
+      formData.append("notes", notes);
+      formData.append("week", week);
+      if (screenshot) {
+        formData.append("screenshot", screenshot);
+      }
+
+      const url = editingTradeId ? `/api/trades/${editingTradeId}` : "/api/trades";
+      const method = editingTradeId ? "PUT" : "POST";
+
+      const res = await fetch(url, {
+        method,
+        body: formData,
+      });
+
+      const data = await res.json().catch(() => ({}));
+
+      if (!res.ok) {
+        setTradeError(data.error || `Failed to save trade (HTTP ${res.status}).`);
+        return;
+      }
+
+      if (data.warning) {
+        setTradeWarning(data.warning);
+      }
+
+      setShowModal(false);
+      setEditingTradeId(null);
+      setPair("");
+      setDate("");
+      setPnl("");
+      setRr("");
+      setLotSize("");
+      setNotes("");
+      setScreenshot(null);
+      fetchTrades(activeAccountId);
     } catch (error) {
       console.error("Error submitting trade", error);
+      setTradeError("Network error while saving trade. Please try again.");
+    } finally {
+      setIsSavingTrade(false);
     }
   };
 
   const openEditModal = (trade: Trade) => {
+    setTradeError(null);
     setEditingTradeId(trade.id);
     setPair(trade.pair);
     setDate(trade.date);
@@ -369,6 +602,13 @@ export default function Home() {
 
   const handleDeleteTrade = async () => {
     if (!tradeToDelete) return;
+    if (storageMode === "local-browser") {
+      const updated = loadLocalTrades().filter((t) => t.id !== tradeToDelete.id);
+      saveLocalTrades(updated);
+      setTradeToDelete(null);
+      applyLocalTrades(activeAccountId);
+      return;
+    }
     try {
       const res = await fetch(`/api/trades/${tradeToDelete.id}`, {
         method: "DELETE",
@@ -409,6 +649,32 @@ export default function Home() {
     if (!activeNoteWeek) return;
     setNoteSaving(true);
     try {
+      if (storageMode === "local-browser") {
+        const updatedNote: WeeklyNote = {
+          week: activeNoteWeek,
+          accountId: activeAccountId,
+          content: noteContent,
+          mistakes: noteMistakes,
+          wins: noteWins,
+          rulesAdherence: noteRules,
+          tags: noteTags,
+          updatedAt: new Date().toISOString(),
+        };
+        const allNotes = loadLocalNotesAll();
+        allNotes[`${activeAccountId}:${activeNoteWeek}`] = updatedNote;
+        if (activeAccountId === "acc_1") {
+          allNotes[activeNoteWeek] = updatedNote;
+        }
+        saveLocalNotesAll(allNotes);
+        setWeeklyNotes((prev) => ({
+          ...prev,
+          [activeNoteWeek]: updatedNote,
+        }));
+        setNoteSavedFeedback(true);
+        setTimeout(() => setNoteSavedFeedback(false), 2500);
+        return;
+      }
+
       const res = await fetch("/api/notes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -823,6 +1089,7 @@ export default function Home() {
             className="btn btn-primary"
             style={{ fontSize: "0.85rem", padding: "0.5rem 1.1rem" }}
             onClick={() => {
+              setTradeError(null);
               setEditingTradeId(null);
               setPair("");
               setDate(new Date().toISOString().split("T")[0]);
@@ -838,6 +1105,64 @@ export default function Home() {
           </button>
         </div>
       </div>
+
+      {storageMode === "local-browser" && showStorageBanner && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "1rem",
+            padding: "0.65rem 1rem",
+            marginBottom: "1rem",
+            borderRadius: "8px",
+            border: "1px solid rgba(245, 158, 11, 0.35)",
+            background: "rgba(245, 158, 11, 0.1)",
+            color: "#fde68a",
+            fontSize: "0.82rem",
+          }}
+        >
+          <span>
+            Saving trades in this browser&apos;s local storage. Add <strong>Upstash Redis</strong> (and optionally <strong>Vercel Blob</strong> for screenshots) in Vercel for cloud sync across devices.
+          </span>
+          <button
+            type="button"
+            className="btn btn-outline"
+            style={{ padding: "0.2rem 0.55rem", fontSize: "0.75rem" }}
+            onClick={() => setShowStorageBanner(false)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {tradeWarning && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: "1rem",
+            padding: "0.65rem 1rem",
+            marginBottom: "1rem",
+            borderRadius: "8px",
+            border: "1px solid rgba(245, 158, 11, 0.35)",
+            background: "rgba(245, 158, 11, 0.1)",
+            color: "#fde68a",
+            fontSize: "0.82rem",
+          }}
+        >
+          <span>{tradeWarning}</span>
+          <button
+            type="button"
+            className="btn btn-outline"
+            style={{ padding: "0.2rem 0.55rem", fontSize: "0.75rem" }}
+            onClick={() => setTradeWarning(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Main Section Navigation Tabs */}
       <nav className="main-nav-tabs">
@@ -1141,7 +1466,7 @@ export default function Home() {
                             onClick={() => setActiveLightboxTrade(trade)}
                             title="Click to view full chart screenshot"
                           >
-                            <img src={`/api/image?file=${trade.screenshot}`} alt={`${trade.pair} Chart`} />
+                            <img src={getScreenshotUrl(trade.screenshot)} alt={`${trade.pair} Chart`} />
                             <div className="screenshot-zoom-overlay">
                               <span>🔍 Click to expand</span>
                             </div>
@@ -1530,7 +1855,7 @@ export default function Home() {
                         <td>
                           {t.screenshot ? (
                             <img
-                              src={`/api/image?file=${t.screenshot}`}
+                              src={getScreenshotUrl(t.screenshot)}
                               alt={t.pair}
                               className="table-thumb"
                               onClick={() => setActiveLightboxTrade(t)}
@@ -1614,7 +1939,7 @@ export default function Home() {
                         onClick={() => setActiveLightboxTrade(trade)}
                         title="Click to view full chart screenshot"
                       >
-                        <img src={`/api/image?file=${trade.screenshot}`} alt={`${trade.pair} Chart`} />
+                        <img src={getScreenshotUrl(trade.screenshot)} alt={`${trade.pair} Chart`} />
                         <div className="screenshot-zoom-overlay">
                           <span>🔍 Click to expand chart</span>
                         </div>
@@ -1954,7 +2279,7 @@ export default function Home() {
 
           <div className="lightbox-body" onClick={() => setActiveLightboxTrade(null)}>
             <img
-              src={`/api/image?file=${activeLightboxTrade.screenshot}`}
+              src={getScreenshotUrl(activeLightboxTrade.screenshot)}
               alt={`${activeLightboxTrade.pair} full size`}
               onClick={(e) => e.stopPropagation()}
             />
@@ -2265,12 +2590,27 @@ export default function Home() {
                   onChange={(e) => setNotes(e.target.value)}
                 />
               </div>
+              {tradeError && (
+                <div
+                  style={{
+                    marginTop: "1rem",
+                    padding: "0.7rem 0.9rem",
+                    borderRadius: "8px",
+                    border: "1px solid rgba(239, 68, 68, 0.45)",
+                    background: "rgba(239, 68, 68, 0.12)",
+                    color: "#fecaca",
+                    fontSize: "0.85rem",
+                  }}
+                >
+                  {tradeError}
+                </div>
+              )}
               <div style={{ display: "flex", gap: "1rem", justifyContent: "flex-end", marginTop: "2rem" }}>
                 <button type="button" className="btn btn-outline" onClick={() => setShowModal(false)}>
                   Cancel
                 </button>
-                <button type="submit" className="btn btn-primary">
-                  {editingTradeId ? "Update Trade" : "Save Trade"}
+                <button type="submit" className="btn btn-primary" disabled={isSavingTrade}>
+                  {isSavingTrade ? "Saving..." : editingTradeId ? "Update Trade" : "Save Trade"}
                 </button>
               </div>
             </form>
@@ -2291,6 +2631,13 @@ export default function Home() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (storageMode === "local-browser") {
+                  saveLocalChallenge(challenge);
+                  const localAccs = loadLocalAccounts();
+                  setAccounts(localAccs.accounts);
+                  setShowChallengeSettings(false);
+                  return;
+                }
                 try {
                   const res = await fetch("/api/challenge", {
                     method: "POST",
@@ -2787,7 +3134,7 @@ export default function Home() {
                             <div style={{ display: "flex", alignItems: "center", gap: "1rem" }}>
                               {t.screenshot ? (
                                 <img
-                                  src={`/api/image?file=${t.screenshot}`}
+                                  src={getScreenshotUrl(t.screenshot)}
                                   alt={`${t.pair} screenshot`}
                                   style={{
                                     width: "64px",
